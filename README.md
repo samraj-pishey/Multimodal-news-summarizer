@@ -16,13 +16,13 @@ A system that reads a news **article**, the **video** published with it and the 
 
 Pick a sample story or upload your own article (PDF), video (MP4 or WebM) or both. The app transcribes the speech with Whisper, scores every sentence, returns the few sentences that matter and the frames worth seeing, and compares them with the journalist's highlights using ROUGE. If you ask for it, it also writes a short abstractive summary with DistilBART. All processing happens on the user's device, and files are never uploaded to a server.
 
-The project builds and compares three approaches:
+The final model is the **hybrid**. It is compared with two baselines:
 
 | Approach | Method |
 |---|---|
-| **M2SM replication** | Fu et al. 2020: BiLSTM encoders, bilinear and bi-hop attention over article, transcript and frames, late+ fusion, REINFORCE frame reward |
-| **Hybrid (M2SM + A2Summ)** | Frozen RoBERTa sentence vectors, a sentence BiLSTM, a 2-layer transformer with one feed-forward expert per modality (text, video, speech), Whisper-timestamp alignment mask, focal and contrastive losses, late+ fusion |
-| **Abstractive baseline** | BART-large-CNN, used without retraining, with greedy decoding chosen on validation |
+| **M2SM replication** (baseline) | Fu et al. 2020: GloVe word vectors, BiLSTM encoders, bilinear and bi-hop attention over article, transcript and frames, late+ fusion, REINFORCE frame reward |
+| **Hybrid (M2SM + A2Summ), final model** | Frozen RoBERTa-base sentence vectors, a sentence BiLSTM, a 2-layer transformer with one feed-forward expert per modality (text, video, speech), Whisper-timestamp alignment mask, focal and contrastive losses, late+ fusion |
+| **Abstractive baseline** (BART) | BART-large-CNN, used without retraining, with greedy decoding chosen on validation |
 
 > **Scope:** This is a research system for summarizing news stories. Its main summaries are **extractive**: they contain only sentences that already exist in the source, so they cannot invent facts. The optional AI summary is abstractive and is labelled as such in the app.
 
@@ -32,7 +32,8 @@ The project builds and compares three approaches:
 |---|---|
 | Dataset | MM-AVS (Fu, Wang & Yang, NAACL 2021): 2,144 stories after cleaning |
 | Splits | 1,359 train · 194 validation · 387 Daily Mail test · 204 CNN test |
-| Text features | GloVe word vectors (M2SM) · frozen RoBERTa-base sentence vectors (hybrid) |
+| Text features | Frozen RoBERTa-base, one 768-d vector per sentence |
+| Model | Hybrid: sentence BiLSTM + 2-layer transformer with text, video and speech experts (about 6M parameters) |
 | Video features | ResNet-50, 1 frame per second, 2,048 numbers per frame |
 | Speech | Whisper large-v3-turbo offline · Whisper tiny.en in the browser |
 | Model selection | Validation only; each test set scored once |
@@ -67,15 +68,18 @@ The project builds and compares three approaches:
      Sentence splitting          Frames, 1/s    Audio track
               |                        |          |
               v                        v          v
-   GloVe / RoBERTa vectors       ResNet-50     Whisper speech-to-text
-              |                  2,048-d        timed sentences
+     RoBERTa sentence vectors    ResNet-50     Whisper: timed sentences
+       (frozen, 768-d)           2,048-d        -> RoBERTa vectors
+              |                        |          |
+              v                        |          |
+       Sentence BiLSTM                 |          |
               |                        |          |
               +-----------+------------+----------+
                           |
                           v
-          Encoder: BiLSTM (M2SM) or transformer with
-          one expert per modality (hybrid), with attention
-          from article sentences to speech and frames
+          2-layer transformer, shared attention,
+          one feed-forward expert per modality,
+          time-alignment mask (frames <-> speech)
                           |
                           v
                  Late+ fusion (β = 0.3)
@@ -85,14 +89,14 @@ The project builds and compares three approaches:
                     |              |
                     v              v
           Top-k sentences      Key frames
-          (extractive)         (VSUMM or model)
+          (extractive)         (VSUMM)
                     |
                     v
        ROUGE against the journalist's highlights
        + optional abstractive summary (BART)
 ```
 
-Each article sentence is turned into numbers. Attention lets each sentence look at the speech and the video frames and take in whatever is relevant. Fusion then decides how much of that multimodal information to keep. The model gives every sentence a score, and the highest-scoring sentences form the summary. The hybrid model also uses Whisper's timestamps, so each stretch of speech attends only to the frames shown while it was being spoken.
+Each article sentence is turned into a RoBERTa vector. Attention lets each sentence look at the speech and the video frames and take in whatever is relevant. Fusion then decides how much of that multimodal information to keep. The model gives every sentence a score, and the highest-scoring sentences form the summary. The model also uses Whisper's timestamps, so each stretch of speech attends only to the frames shown while it was being spoken.
 
 If only an article is uploaded, the app uses a text-only model. If only a video is uploaded, Whisper's transcribed sentences take the article's place and VSUMM (k-means over frame features) picks the frames.
 
@@ -109,7 +113,6 @@ The project uses **MM-AVS**, a public research dataset. Each story contains the 
 | Removed: empty or broken video | 80 stories |
 | **Kept** | **2,144 stories** |
 | Near-duplicate check | 8-word shingles, Jaccard > 0.3: 892 duplicate pairs found |
-| Vocabulary | 19,531 words (at least 2 uses in training, with a GloVe vector) |
 | Speech kept | Whisper segments with no_speech ≤ 0.6 and avg_logprob ≥ −1.0; a story keeps its speech if at least 5 words survive |
 
 | Partition | Stories | Role |
@@ -206,7 +209,7 @@ Each run's full results and per-story scores are in `outputs/m2sm/runs/`, `outpu
 - **AI summary:** an on-demand abstractive summary from DistilBART (`Xenova/distilbart-cnn-6-6`, 8-bit), loaded the first time the button is pressed.
 - **How it works:** an animated, nine-step walkthrough of the hybrid model on a real test story, covering tokens, vectors, attention, experts, alignment, fusion, scores and evaluation.
 
-The first run downloads up to about 130 MB of models, which the browser then caches.
+The first run downloads up to about 130 MB of models, which the browser then caches. RoBERTa is too large to download into a browser, so the app runs the lighter M2SM network (scored on the same test set; see Results, section 1) for sentence scores, and the hybrid model drives the "How it works" walkthrough.
 
 ---
 
@@ -264,7 +267,7 @@ python3.12 -m venv .venv
 
 ### Reproduce the experiments
 
-Download MM-AVS into `data/data/` as described in [`docs/DATA.md`](docs/DATA.md), and GloVe 6B 100d into `data/glove/glove.6B.100d.txt`. Then run:
+Download MM-AVS into `data/data/` as described in [`docs/DATA.md`](docs/DATA.md), Only the M2SM baseline also needs GloVe 6B 100d, at `data/glove/glove.6B.100d.txt`. Then run:
 
 ```bash
 .venv/bin/python src/build_splits.py
